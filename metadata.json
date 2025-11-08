@@ -1,0 +1,5 @@
+{
+  "name": "Copy of Download Axel",
+  "description": "An application to read video links from an Excel file and download them in your browser. Upload an .xlsx file with video URLs in the first column, and the app will trigger a download for each video.",
+  "requestFramePermissions": []
+}
