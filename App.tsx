@@ -12,13 +12,18 @@ declare global {
         XLSX: any;
     }
 
-    interface FileSystemDirectoryHandle {
+    interface FileSystemHandle {
+        queryPermission(descriptor?: { mode?: 'read' | 'readwrite' }): Promise<PermissionState>;
+        requestPermission(descriptor?: { mode?: 'read' | 'readwrite' }): Promise<PermissionState>;
+    }
+
+    interface FileSystemDirectoryHandle extends FileSystemHandle {
         getFileHandle(name: string, options?: { create?: boolean }): Promise<FileSystemFileHandle>;
         values(): AsyncIterable<FileSystemFileHandle | FileSystemDirectoryHandle>;
         name: string;
     }
 
-    interface FileSystemFileHandle {
+    interface FileSystemFileHandle extends FileSystemHandle {
         createWritable(): Promise<FileSystemWritableFileStream>;
     }
 
@@ -128,14 +133,29 @@ const App: React.FC = () => {
         }
     };
 
+    // Verify permission for File System Access API
+    const verifyPermission = async (fileHandle: FileSystemDirectoryHandle, readWrite: boolean) => {
+        const options: any = {
+            mode: readWrite ? 'readwrite' : 'read',
+        };
+        // Check if permission was already granted. If so, return true.
+        if ((await fileHandle.queryPermission(options)) === 'granted') {
+            return true;
+        }
+        // Request permission. If the user grants permission, return true.
+        if ((await fileHandle.requestPermission(options)) === 'granted') {
+            return true;
+        }
+        // The user didn't grant permission, so return false.
+        return false;
+    };
+
     // Helper function to handle the complex fetching logic with proxies
     const robustFetch = async (url: string): Promise<Blob> => {
         // Check for Mixed Content (Secure App -> Insecure Link)
         const isMixedContent = window.location.protocol === 'https:' && url.startsWith('http:');
         
         // Strategy 1: Direct Fetch
-        // Only attempt direct fetch if it's NOT mixed content, or if we want to risk it.
-        // Direct fetch is fastest and preferred if it works.
         if (!isMixedContent) {
             try {
                 const controller = new AbortController();
@@ -155,11 +175,9 @@ const App: React.FC = () => {
         }
 
         // Strategy 2: Proxy Strategy with IP Bypass
-        // Many proxies block raw IPs (e.g., 52.202.x.x). We convert them to nip.io hostnames.
         const ipToNipIo = (u: string): string | null => {
             try {
                 const urlObj = new URL(u);
-                // Check if hostname looks like an IPv4 address
                 if (/^(\d{1,3}\.){3}\d{1,3}$/.test(urlObj.hostname)) {
                     urlObj.hostname = `${urlObj.hostname}.nip.io`;
                     return urlObj.toString();
@@ -172,29 +190,23 @@ const App: React.FC = () => {
 
         const nipIoUrl = ipToNipIo(url);
         
-        // List of URLs to try: Original first, then the "masked" hostname version
         const targets = [url];
         if (nipIoUrl) targets.push(nipIoUrl);
 
         const proxies = [
-            // Proxy 1: CORSProxy.io (Reliable, handles binary well)
             (u: string) => `https://corsproxy.io/?${encodeURIComponent(u)}`,
-            // Proxy 2: AllOrigins (Backup)
             (u: string) => `https://api.allorigins.win/raw?url=${encodeURIComponent(u)}`,
-            // Proxy 3: CodeTabs (Backup)
             (u: string) => `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(u)}`,
-            // Proxy 4: ThingProxy (Another backup)
             (u: string) => `https://thingproxy.freeboard.io/fetch/${u}`
         ];
 
-        // Try every combination of Target URL + Proxy
         for (const targetUrl of targets) {
             for (const proxyGen of proxies) {
                 try {
                     const proxyUrl = proxyGen(targetUrl);
                     
                     const controller = new AbortController();
-                    const timeoutId = setTimeout(() => controller.abort(), 15000); // 15s timeout for proxies
+                    const timeoutId = setTimeout(() => controller.abort(), 15000); 
                     
                     const response = await fetch(proxyUrl, { 
                         credentials: 'omit',
@@ -214,7 +226,7 @@ const App: React.FC = () => {
 
     const handleDownload = useCallback(async () => {
         const manualUrls = (linksInput.match(/(https?:\/\/[^\s;,\n<>"]+)/g) || []);
-        const allUrls = [...new Set([...manualUrls, ...excelLinks])]; // Remove duplicates
+        const allUrls = [...new Set([...manualUrls, ...excelLinks])];
         
         const validUrls = allUrls.filter(url => url.length > 5);
 
@@ -223,44 +235,85 @@ const App: React.FC = () => {
             return;
         }
 
-        setIsDownloading(true);
         setError(null);
 
-        const initialProgress = validUrls.map(url => ({
-            url,
-            filename: url.substring(url.lastIndexOf('/') + 1) || 'download',
+        // 1. Prepare Tasks and Filenames
+        const tasks = validUrls.map((url, index) => {
+             // Extract filename, remove query params, fallback to index
+             let filename = 'download.mp4';
+             try {
+                const urlObj = new URL(url);
+                const pathParts = urlObj.pathname.split('/');
+                const lastPart = pathParts[pathParts.length - 1];
+                if (lastPart && lastPart.trim() !== '') {
+                    filename = lastPart;
+                } else {
+                    filename = `video_${index + 1}.mp4`;
+                }
+             } catch (e) {
+                filename = `video_${index + 1}.mp4`;
+             }
+             
+             // Basic sanitization
+             filename = filename.replace(/[^a-zA-Z0-9\.\-_]/g, '_');
+             
+             return { url, filename, fileHandle: null as FileSystemFileHandle | null };
+        });
+
+        // 2. Pre-create file handles (CRITICAL: Must be done before async fetches to keep user activation)
+        if (directoryHandle && isPickerSupported) {
+            const hasPermission = await verifyPermission(directoryHandle, true);
+            if (!hasPermission) {
+                setError("Permissão de escrita negada na pasta selecionada. Usando download padrão.");
+                setDirectoryHandle(null); // Fallback to standard
+            } else {
+                try {
+                    for (const task of tasks) {
+                        // Create placeholder files
+                        const handle = await directoryHandle.getFileHandle(task.filename, { create: true });
+                        task.fileHandle = handle;
+                    }
+                } catch (err) {
+                    console.error("Error creating file handles:", err);
+                    setError("Erro ao criar arquivos na pasta. Alguns downloads podem ser feitos via navegador.");
+                }
+            }
+        }
+
+        // 3. Start Download Process
+        setIsDownloading(true);
+        const initialProgress = tasks.map(t => ({
+            url: t.url,
+            filename: t.filename,
             status: DownloadStatusEnum.PENDING,
         }));
         setDownloadProgress(initialProgress);
 
-        // Process downloads one by one (or could be parallelized with Promise.all for small batches)
-        for (let i = 0; i < validUrls.length; i++) {
-            const currentUrl = validUrls[i];
-            let cleanUrl = currentUrl.split('?')[0]; 
-            const filename = cleanUrl.substring(cleanUrl.lastIndexOf('/') + 1) || `video_${i + 1}.mp4`;
+        for (let i = 0; i < tasks.length; i++) {
+            const task = tasks[i];
             
-            setDownloadProgress(prev => prev.map(p => p.url === currentUrl ? { ...p, status: DownloadStatusEnum.DOWNLOADING } : p));
+            setDownloadProgress(prev => prev.map(p => p.url === task.url ? { ...p, status: DownloadStatusEnum.DOWNLOADING } : p));
             
             try {
-                const blob = await robustFetch(currentUrl);
+                const blob = await robustFetch(task.url);
 
-                if (directoryHandle && isPickerSupported) {
-                    const fileHandle = await directoryHandle.getFileHandle(filename, { create: true });
-                    const writable = await fileHandle.createWritable();
+                if (task.fileHandle) {
+                    // Write to pre-created handle
+                    const writable = await task.fileHandle.createWritable();
                     await writable.write(blob);
                     await writable.close();
                 } else {
                     // Fallback to basic download
                     const link = document.createElement('a');
                     link.href = URL.createObjectURL(blob);
-                    link.download = filename;
+                    link.download = task.filename;
                     document.body.appendChild(link);
                     link.click();
                     document.body.removeChild(link);
                     URL.revokeObjectURL(link.href);
                 }
                 
-                setDownloadProgress(prev => prev.map(p => p.url === currentUrl ? { ...p, status: DownloadStatusEnum.SUCCESS } : p));
+                setDownloadProgress(prev => prev.map(p => p.url === task.url ? { ...p, status: DownloadStatusEnum.SUCCESS } : p));
             } catch (downloadError) {
                 console.error('Download error:', downloadError);
                 let errorMessage = (downloadError as Error).message;
@@ -269,7 +322,7 @@ const App: React.FC = () => {
                      errorMessage = "Erro de Rede. Tente o Link Direto.";
                 }
 
-                setDownloadProgress(prev => prev.map(p => p.url === currentUrl ? { 
+                setDownloadProgress(prev => prev.map(p => p.url === task.url ? { 
                     ...p, 
                     status: DownloadStatusEnum.ERROR, 
                     error: errorMessage 
